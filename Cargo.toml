@@ -1,0 +1,13 @@
+[package]
+name = "appcompat"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Parse and correlate the Windows ShimCache (AppCompatCache) and Amcache.hve execution artifacts"
+keywords = ["forensics", "dfir", "windows", "shimcache", "amcache"]
+categories = ["parser-implementations"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/caylash/appcompat-rs"
+
+[dependencies]
+chrono = { version = "0.4.38", default-features = false, features = ["std"] }
