@@ -8,6 +8,7 @@ keywords = ["forensics", "dfir", "windows", "shimcache", "amcache"]
 categories = ["parser-implementations"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/caylash/appcompat-rs"
+exclude = ["src/tests.rs"]
 
 [dependencies]
 chrono = { version = "0.4.38", default-features = false, features = ["std"] }
