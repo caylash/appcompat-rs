@@ -23,15 +23,26 @@
 ```rust,no_run
 use appcompat::{amcache, correlate::correlate, hive::Hive, shimcache};
 
-fn main() -> Result<(), appcompat::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shim = shimcache::from_system_hive(&Hive::open("SYSTEM")?)?;
     let inventory = amcache::parse(&Hive::open("Amcache.hve")?)?;
 
-    for program in correlate(&shim, &inventory.files).programs {
+    let result = correlate(&shim, &inventory.files);
+    for program in &result.programs {
         println!("{:?}  {}", program.presence(), program.path);
     }
     Ok(())
 }
+```
+
+### CSV (`serde` + `csv`)
+
+```rs
+let mut writer = csv::Writer::from_writer(std::io::stdout());
+for row in result.csv_rows() {
+    writer.serialize(row)?;
+}
+writer.flush()?;
 ```
 
 ## API
@@ -47,6 +58,7 @@ fn main() -> Result<(), appcompat::Error> {
 | `inventory.application_for(file)` | `Option<&AmcacheApplication>` |
 | `correlate(&shim, &inventory.files)` | Programs + unmatched records |
 | `program.presence()` | `Both`, `ShimCacheOnly`, `AmcacheOnly` |
+| `result.csv_rows()` | `path`, `presence`, `sha1`, `size` |
 
 ## License
 

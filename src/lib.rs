@@ -880,6 +880,20 @@ pub mod correlate {
         AmcacheOnly,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+    /// A flat record from [`Correlation::csv_rows`].
+    pub struct CsvRow<'a> {
+        /// Normalized program path.
+        pub path: &'a str,
+        /// Artifacts containing this path.
+        pub presence: Presence,
+        /// SHA-1 from the matching [`AmcacheFile`], if recorded.
+        pub sha1: Option<&'a str>,
+        /// File size in bytes, if recorded.
+        pub size: Option<u64>,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[cfg_attr(feature = "serde", derive(serde::Serialize))]
     #[cfg_attr(feature = "serde", serde(into = "SerializedProgram<'a>"))]
@@ -940,6 +954,28 @@ pub mod correlate {
     }
 
     impl<'a> Correlation<'a> {
+        /// One row per Amcache file or ShimCache-only path in [`Self::programs`], in path order.
+        pub fn csv_rows(&self) -> impl Iterator<Item = CsvRow<'_>> {
+            self.programs.iter().flat_map(|program| {
+                let row = CsvRow {
+                    path: &program.path,
+                    presence: program.presence(),
+                    sha1: None,
+                    size: None,
+                };
+                let shim_only = program.amcache.is_empty().then_some(row);
+                program
+                    .amcache
+                    .iter()
+                    .map(move |file| CsvRow {
+                        sha1: file.sha1.as_deref(),
+                        size: file.size,
+                        ..row
+                    })
+                    .chain(shim_only)
+            })
+        }
+
         /// The rows with the given presence, in path order.
         pub fn with_presence(&self, presence: Presence) -> impl Iterator<Item = &Program<'a>> {
             self.programs
@@ -1053,6 +1089,7 @@ pub mod correlate {
         fn empty_inputs_give_empty_result() {
             let result = correlate(&[], &[]);
             assert!(result.programs.is_empty());
+            assert_eq!(result.csv_rows().next(), None);
             assert!(result.unmatched_shimcache.is_empty() && result.unmatched_amcache.is_empty());
         }
 

@@ -438,6 +438,57 @@ fn serializes_correlation_from_synthetic_hives() {
     assert_eq!(json["version"], "1.2.3.255");
 }
 
+#[cfg(feature = "serde")]
+#[test]
+fn writes_flat_csv_rows_in_path_order() {
+    use crate::{amcache::AmcacheFile, correlate::correlate, shimcache};
+
+    let cache = shim_value(
+        0x34,
+        &[
+            shim_entry(r"C:\Tools\Shim.exe", 0, &[]),
+            shim_entry(r"C:\Tools\Both.exe", 0, &[]),
+            shim_entry(r"\??\C:\Tools\BOTH.exe", 0, &[]),
+            shim_entry(PACKAGED_APP, 0, &[]),
+        ],
+    );
+    let shim = shimcache::parse(&cache).unwrap();
+    let files = [
+        AmcacheFile {
+            path: Some(r"C:\Tools\Both.exe".into()),
+            sha1: Some(HASH.into()),
+            size: Some(123),
+            ..Default::default()
+        },
+        AmcacheFile {
+            path: Some(r"c:\tools\both.exe".into()),
+            size: Some(0),
+            ..Default::default()
+        },
+        AmcacheFile {
+            path: Some(r"C:\Tools\App,One.exe".into()),
+            ..Default::default()
+        },
+        AmcacheFile::default(),
+    ];
+    let result = correlate(&shim, &files);
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    for row in result.csv_rows() {
+        writer.serialize(row).unwrap();
+    }
+    let csv = String::from_utf8(writer.into_inner().unwrap()).unwrap();
+    assert_eq!(
+        csv,
+        format!(
+            "path,presence,sha1,size\n\
+             \"c:\\tools\\app,one.exe\",AmcacheOnly,,\n\
+             c:\\tools\\both.exe,Both,{HASH},123\n\
+             c:\\tools\\both.exe,Both,,0\n\
+             c:\\tools\\shim.exe,ShimCacheOnly,,\n"
+        )
+    );
+}
+
 #[test]
 fn filetime_conversion_matches_known_points() {
     assert_eq!(filetime_to_utc(0), None);
