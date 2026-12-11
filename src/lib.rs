@@ -126,7 +126,7 @@ pub mod path {
         {
             return None;
         }
-        // shortcut: Unicode lowercasing approximates NTFS's upcase table, revisit if non-Latin paths fail to join.
+        // Unicode lowercasing approximates NTFS case matching.
         Some(path.to_lowercase())
     }
 
@@ -185,16 +185,37 @@ pub mod shimcache {
     const ENTRY_HEADER_LEN: usize = 12;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    /// One cached program path.
+    #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+    /// One cached program path or packaged app.
     pub struct ShimCacheEntry {
         /// 0 is the most recently inserted or updated entry.
         pub position: usize,
-        /// The path as recorded, often in the NT namespace (`\??\C:\...`).
+        /// The path or tab-separated [packaged app](Self::packaged_app) as recorded.
         pub path: String,
         /// The file's last-modified time, not when it ran or was cached.
         pub last_modified_filetime: u64,
         /// Undocumented per-entry data, kept raw.
         pub data: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+    /// The seven fields of a Store/MSIX entry in ShimCache.
+    pub struct PackagedApp<'a> {
+        /// The leading hexadecimal value, whose meaning is unknown.
+        pub unknown: u32,
+        /// Package version in major.minor.build.revision order.
+        pub version: String,
+        /// Maximum tested OS version for the target device family.
+        pub max_version_tested: String,
+        /// Target machine code, such as `0x8664` for x64.
+        pub architecture: u16,
+        /// Package identity name.
+        pub name: &'a str,
+        /// Package publisher ID.
+        pub publisher_id: &'a str,
+        /// Resource ID as recorded, often empty or `neutral`.
+        pub resource_id: &'a str,
     }
 
     impl ShimCacheEntry {
@@ -207,6 +228,45 @@ pub mod shimcache {
         pub fn normalized_path(&self) -> Option<String> {
             crate::path::normalize(&self.path)
         }
+
+        /// Decodes a Store/MSIX record, returning `None` for file paths or malformed records.
+        pub fn packaged_app(&self) -> Option<PackagedApp<'_>> {
+            let mut fields = self.path.split('\t');
+            let unknown = hex_field(fields.next()?, 8)? as u32;
+            let version = hex_field(fields.next()?, 16)?;
+            let max_version_tested = hex_field(fields.next()?, 16)?;
+            let architecture = hex_field(fields.next()?, 4)? as u16;
+            let name = fields.next()?;
+            let publisher_id = fields.next()?;
+            let resource_id = fields.next()?;
+            if name.is_empty() || publisher_id.is_empty() || fields.next().is_some() {
+                return None;
+            }
+            Some(PackagedApp {
+                unknown,
+                version: package_version(version),
+                max_version_tested: package_version(max_version_tested),
+                architecture,
+                name,
+                publisher_id,
+                resource_id,
+            })
+        }
+    }
+
+    fn hex_field(field: &str, width: usize) -> Option<u64> {
+        if field.len() != width || !field.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(field, 16).ok()
+    }
+
+    fn package_version(packed: u64) -> String {
+        let major = packed >> 48;
+        let minor = (packed >> 32) as u16;
+        let build = (packed >> 16) as u16;
+        let revision = packed as u16;
+        format!("{major}.{minor}.{build}.{revision}")
     }
 
     /// Parses the raw bytes of the `AppCompatCache` registry value.
@@ -521,6 +581,7 @@ pub mod amcache {
     const SHA1_HEX_LEN: usize = 40;
 
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize))]
     /// One `Root\InventoryApplicationFile` record: a file Windows inventoried.
     pub struct AmcacheFile {
         /// The record's key name, usually `<file name>|<hash>`; not a path.
@@ -570,6 +631,7 @@ pub mod amcache {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize))]
     /// One `Root\InventoryApplication` record: an installed program.
     pub struct AmcacheApplication {
         /// The record's key name, which file records refer to as `ProgramId`.
@@ -602,6 +664,7 @@ pub mod amcache {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize))]
     /// The decoded inventory.
     pub struct Amcache {
         /// File records, in stored order.
@@ -806,6 +869,7 @@ pub mod correlate {
     use std::collections::BTreeMap;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize))]
     /// Which artifacts recorded a path.
     pub enum Presence {
         /// Recorded by both artifacts.
@@ -817,6 +881,8 @@ pub mod correlate {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+    #[cfg_attr(feature = "serde", serde(into = "SerializedProgram<'a>"))]
     /// Everything recorded about one normalized path.
     pub struct Program<'a> {
         /// The join key from [`crate::path::normalize`].
@@ -839,7 +905,30 @@ pub mod correlate {
         }
     }
 
+    #[cfg(feature = "serde")]
+    #[derive(serde::Serialize)]
+    #[serde(rename = "Program")]
+    struct SerializedProgram<'a> {
+        path: String,
+        presence: Presence,
+        shimcache: Vec<&'a ShimCacheEntry>,
+        amcache: Vec<&'a AmcacheFile>,
+    }
+
+    #[cfg(feature = "serde")]
+    impl<'a> From<Program<'a>> for SerializedProgram<'a> {
+        fn from(program: Program<'a>) -> Self {
+            Self {
+                presence: program.presence(),
+                path: program.path,
+                shimcache: program.shimcache,
+                amcache: program.amcache,
+            }
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize))]
     /// The result of [`correlate`].
     pub struct Correlation<'a> {
         /// One row per normalized path, sorted by path.

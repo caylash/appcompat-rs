@@ -1,6 +1,6 @@
 [package]
 name = "appcompat"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Parse and correlate the Windows ShimCache (AppCompatCache) and Amcache.hve execution artifacts"
@@ -10,5 +10,12 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/caylash/appcompat-rs"
 exclude = ["src/tests.rs"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 chrono = { version = "0.4.38", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"

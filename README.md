@@ -6,57 +6,48 @@
 
 ## Features
 
-- ShimCache (AppCompatCache) entries from a SYSTEM hive or a raw `AppCompatCache` value
-- Amcache.hve file records (path, SHA-1, size, version info) and installed programs
-- Correlation by normalized path: both artifacts, ShimCache only, Amcache only
-- Built-in read-only registry hive reader with `.LOG1`/`.LOG2` transaction-log replay
-- Pure Rust, no `unsafe`, cross-platform (Linux, macOS, Windows)
-- Errors instead of panics or endless loops on malformed input
+- ShimCache · Windows 10/11 · SYSTEM, raw `AppCompatCache`, Store/MSIX
+- Amcache · Windows 10 1709+/11 · SHA-1, size, version, installed apps
+- Correlation by normalized path
+- Optional `serde` · JSON, flat CSV records
 
 ## Installation
 
-```sh
-cargo add appcompat
-```
+| Features | Command |
+| --- | --- |
+| Default | `cargo add appcompat` |
+| `serde` | `cargo add appcompat --features serde` |
 
 ## Usage
 
 ```rust,no_run
-use appcompat::{amcache, correlate, hive::Hive, shimcache};
+use appcompat::{amcache, correlate::correlate, hive::Hive, shimcache};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let system = Hive::open("SYSTEM")?;
-    let amcache_hive = Hive::open("Amcache.hve")?;
+fn main() -> Result<(), appcompat::Error> {
+    let shim = shimcache::from_system_hive(&Hive::open("SYSTEM")?)?;
+    let inventory = amcache::parse(&Hive::open("Amcache.hve")?)?;
 
-    let shim = shimcache::from_system_hive(&system)?;
-    let inventory = amcache::parse(&amcache_hive)?;
-
-    let result = correlate::correlate(&shim, &inventory.files);
-    for program in &result.programs {
+    for program in correlate(&shim, &inventory.files).programs {
         println!("{:?}  {}", program.presence(), program.path);
     }
     Ok(())
 }
 ```
 
-| Call | Returns |
+## API
+
+| Call | Result |
 | --- | --- |
-| `Hive::open(path)` | Hive from disk, `.LOG1`/`.LOG2` next to it replayed |
-| `Hive::new(bytes, &logs)` | Hive from bytes in memory, `logs` replayed |
-| `shimcache::from_system_hive(&hive)` | ShimCache entries from a SYSTEM hive |
-| `shimcache::parse(bytes)` | ShimCache entries from a raw `AppCompatCache` value |
-| `amcache::parse(&hive)` | Amcache file records and installed programs |
-| `correlate::correlate(&shim, &files)` | Rows per program path, plus unjoinable entries |
-
-## Supported formats
-
-| Input | Supported | Not supported |
-| --- | --- | --- |
-| ShimCache | Windows 10, 11 | XP to 8.1 (`Error::UnsupportedFormat`) |
-| Amcache | `Root\InventoryApplicationFile` (Windows 10 1709+, 11) | `Root\File` (`Error::UnsupportedFormat`) |
-| Transaction logs | Windows 8.1+ `HvLE` | Pre-8.1 `DIRT` (`Error::Replay`) |
-| Hive contents | Keys, values, all subkey list kinds, big data | Deleted keys and values, security descriptors, class names |
+| `Hive::open(path)` | Hive + adjacent `.LOG1`/`.LOG2` replay |
+| `Hive::new(bytes, &logs)` | In-memory hive + log replay |
+| `shimcache::from_system_hive(&system)` | ShimCache entries from SYSTEM |
+| `shimcache::parse(bytes)` | Entries from raw `AppCompatCache` |
+| `entry.packaged_app()` | `Option<PackagedApp>` |
+| `amcache::parse(&hive)` | Files + applications |
+| `inventory.application_for(file)` | `Option<&AmcacheApplication>` |
+| `correlate(&shim, &inventory.files)` | Programs + unmatched records |
+| `program.presence()` | `Both`, `ShimCacheOnly`, `AmcacheOnly` |
 
 ## License
 
-[MIT](https://opensource.org/licenses/MIT) or [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0), at your option (texts in `LICENSE`)
+- [MIT](https://opensource.org/licenses/MIT) OR [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)

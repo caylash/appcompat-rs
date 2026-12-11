@@ -577,7 +577,7 @@ pub(crate) const ENTRY_PAGE_REFS: usize = 0x28;
 pub(crate) const PAGE_REF_LEN: usize = 8;
 const KTM_LOCKED: u32 = 1;
 const MARVIN32_SEED: u64 = 0x82EF_4D88_7A4E_55C5;
-// shortcut: a forged log can claim any hive size, so cap it far above real hives, raise if one ever exceeds it.
+// Cap replay at 512 MiB to limit allocations from forged hive sizes.
 const MAX_REPLAYED_LEN: usize = 512 << 20;
 
 struct LogEntry<'a> {

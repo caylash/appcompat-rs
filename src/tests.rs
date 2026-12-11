@@ -356,6 +356,88 @@ pub(crate) fn amcache_key() -> Key {
     )
 }
 
+const PACKAGED_APP: &str =
+    "0000000b\t00010002000300ff\t000A00004E200001\t8664\tExample.Agent\tabcde12345xyz\t";
+
+#[test]
+fn decodes_packaged_apps_without_joining_them_as_paths() {
+    use crate::{correlate, shimcache};
+
+    let cache = shim_value(
+        0x34,
+        &[
+            shim_entry(PACKAGED_APP, 0, &[]),
+            shim_entry(&format!("{PACKAGED_APP}neutral"), 0, &[]),
+            shim_entry(r"C:\Tools\agent.exe", FIXTURE_FILETIME, &[]),
+        ],
+    );
+    let shim = shimcache::parse(&cache).unwrap();
+    let result = correlate::correlate(&shim, &[]);
+    assert_eq!(result.unmatched_shimcache, [&shim[0], &shim[1]]);
+    assert_eq!(shim[0].path, PACKAGED_APP);
+    let app = shim[0].packaged_app().unwrap();
+    assert_eq!(app.unknown, 11);
+    assert_eq!(app.version, "1.2.3.255");
+    assert_eq!(app.max_version_tested, "10.0.20000.1");
+    assert_eq!(app.architecture, 0x8664);
+    assert_eq!(app.name, "Example.Agent");
+    assert_eq!(app.publisher_id, "abcde12345xyz");
+    assert_eq!(app.resource_id, "");
+    assert_eq!(shim[1].packaged_app().unwrap().resource_id, "neutral");
+    assert_eq!(shim[2].packaged_app(), None);
+}
+
+#[test]
+fn malformed_packaged_apps_keep_the_raw_record() {
+    use crate::shimcache;
+
+    for raw in [
+        PACKAGED_APP.trim_end().to_owned(),
+        format!("{PACKAGED_APP}\textra"),
+        PACKAGED_APP.replace("0000000b", "+000000b"),
+        PACKAGED_APP.replace("00ff", "00fg"),
+        PACKAGED_APP.replace("4E20", "4E2"),
+        PACKAGED_APP.replace("8664", "18664"),
+        PACKAGED_APP.replace("Example.Agent", ""),
+        PACKAGED_APP.replace("abcde12345xyz", ""),
+    ] {
+        let cache = shim_value(0x34, &[shim_entry(&raw, 0, &[])]);
+        let shim = shimcache::parse(&cache).unwrap();
+        assert_eq!(shim[0].path, raw);
+        assert_eq!(shim[0].packaged_app(), None, "{raw:?}");
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serializes_correlation_from_synthetic_hives() {
+    use crate::{amcache, correlate, shimcache};
+
+    let cache = shim_value(
+        0x34,
+        &[
+            shim_entry(r"\??\C:\Tools\Agent.exe", FIXTURE_FILETIME, &[]),
+            shim_entry(PACKAGED_APP, 0, &[]),
+        ],
+    );
+    let system = Hive::new(build(&system_hive(&cache)), &[]).unwrap();
+    let inventory = Hive::new(build(&amcache_key()), &[]).unwrap();
+    let shim = shimcache::from_system_hive(&system).unwrap();
+    let inventory = amcache::parse(&inventory).unwrap();
+    let result = correlate::correlate(&shim, &inventory.files);
+
+    let json = serde_json::to_value(&result).unwrap();
+    let program = &json["programs"][0];
+    assert_eq!(program["path"], r"c:\tools\agent.exe");
+    assert_eq!(program["presence"], "Both");
+    assert_eq!(program["amcache"][0]["sha1"], HASH);
+    assert_eq!(json["unmatched_shimcache"][0]["path"], PACKAGED_APP);
+    let app = result.unmatched_shimcache[0].packaged_app().unwrap();
+    let json = serde_json::to_value(app).unwrap();
+    assert_eq!(json["name"], "Example.Agent");
+    assert_eq!(json["version"], "1.2.3.255");
+}
+
 #[test]
 fn filetime_conversion_matches_known_points() {
     assert_eq!(filetime_to_utc(0), None);
