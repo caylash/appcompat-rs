@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
+/// Read-only parser for Windows registry hive files, with transaction-log replay.
 pub mod hive;
 #[cfg(test)]
 mod tests;
@@ -10,12 +12,25 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+/// Why parsing failed.
 pub enum Error {
+    /// A recognized layout this crate does not decode; names the Windows version.
     UnsupportedFormat(&'static str),
-    Malformed { offset: usize, reason: &'static str },
+    /// The bytes do not match the expected layout.
+    Malformed {
+        /// Byte position in the input where parsing stopped.
+        offset: usize,
+        /// What did not match.
+        reason: &'static str,
+    },
+    /// The hive has changes that exist only in its transaction logs, and none were given.
     DirtyHive,
+    /// The transaction logs could not be replayed into the hive.
     Replay(&'static str),
+    /// A key or value the artifact needs is not in the hive.
     Missing(&'static str),
+    /// A hive or log file could not be read.
+    Io(std::io::ErrorKind),
 }
 
 impl fmt::Display for Error {
@@ -31,6 +46,7 @@ impl fmt::Display for Error {
             ),
             Error::Replay(reason) => write!(f, "transaction log replay failed: {reason}"),
             Error::Missing(what) => write!(f, "not found in hive: {what}"),
+            Error::Io(kind) => write!(f, "could not read file: {kind}"),
         }
     }
 }
@@ -84,7 +100,9 @@ pub(crate) fn write_u32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Path normalization used to join the two artifacts.
 pub mod path {
+    /// A lowercase `x:\...` join key for a local drive path; `None` for device, UNC, volume-GUID, stream and other ambiguous paths.
     pub fn normalize(path: &str) -> Option<String> {
         // NT object-manager (`\??\`) or Win32 long-path (`\\?\`) prefix; Windows never stacks them.
         let path = path
@@ -156,6 +174,7 @@ pub mod path {
     }
 }
 
+/// ShimCache (AppCompatCache) parsing for Windows 10 and 11.
 pub mod shimcache {
     use crate::hive::Hive;
     use crate::{Error, filetime_to_utc, malformed, u16_at, u32_at, u64_at, utf16_units};
@@ -166,25 +185,31 @@ pub mod shimcache {
     const ENTRY_HEADER_LEN: usize = 12;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
+    /// One cached program path.
     pub struct ShimCacheEntry {
         /// 0 is the most recently inserted or updated entry.
         pub position: usize,
+        /// The path as recorded, often in the NT namespace (`\??\C:\...`).
         pub path: String,
         /// The file's last-modified time, not when it ran or was cached.
         pub last_modified_filetime: u64,
+        /// Undocumented per-entry data, kept raw.
         pub data: Vec<u8>,
     }
 
     impl ShimCacheEntry {
+        /// [`Self::last_modified_filetime`] in UTC.
         pub fn last_modified(&self) -> Option<DateTime<Utc>> {
             filetime_to_utc(self.last_modified_filetime)
         }
 
+        /// The path as a join key; see [`crate::path::normalize`].
         pub fn normalized_path(&self) -> Option<String> {
             crate::path::normalize(&self.path)
         }
     }
 
+    /// Parses the raw bytes of the `AppCompatCache` registry value.
     pub fn parse(value: &[u8]) -> Result<Vec<ShimCacheEntry>, Error> {
         let mut offset = header_len(value)?;
         let mut entries = Vec::new();
@@ -211,17 +236,18 @@ pub mod shimcache {
         Ok(entries)
     }
 
+    /// Reads and parses the cache from an offline SYSTEM hive.
     pub fn from_system_hive(hive: &Hive) -> Result<Vec<ShimCacheEntry>, Error> {
         // CurrentControlSet exists only on a live system; offline, Select\Current names it.
         let current = hive
-            .open("Select")?
+            .open_key("Select")?
             .ok_or(Error::Missing("Select key (is this a SYSTEM hive?)"))?
             .value("Current")?
             .and_then(|value| value.dword())
             .ok_or(Error::Missing(r"Select\Current DWORD"))?;
         let path = format!(r"ControlSet{current:03}\Control\Session Manager\AppCompatCache");
         let value = hive
-            .open(&path)?
+            .open_key(&path)?
             .ok_or(Error::Missing(
                 r"ControlSet00N\Control\Session Manager\AppCompatCache key",
             ))?
@@ -485,6 +511,7 @@ pub mod shimcache {
     }
 }
 
+/// Amcache.hve inventory decoding for Windows 10 1709 and later.
 pub mod amcache {
     use crate::hive::{Hive, Key, Value};
     use crate::{Error, filetime_to_utc};
@@ -494,66 +521,97 @@ pub mod amcache {
     const SHA1_HEX_LEN: usize = 40;
 
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    /// One `Root\InventoryApplicationFile` record: a file Windows inventoried.
     pub struct AmcacheFile {
+        /// The record's key name, usually `<file name>|<hash>`; not a path.
         pub key_name: String,
         /// When Windows last updated the record, not when the file ran.
         pub key_last_written_filetime: u64,
+        /// `LowerCaseLongPath`.
         pub path: Option<String>,
         /// SHA-1 of only the first 31,457,280 bytes (30 MiB) of the file.
         pub sha1: Option<String>,
+        /// `Size` in bytes.
         pub size: Option<u64>,
+        /// `Name`.
         pub name: Option<String>,
+        /// `OriginalFileName` from the version resource.
         pub original_file_name: Option<String>,
+        /// `Publisher` from the version resource; not a verified signer.
         pub publisher: Option<String>,
+        /// `Version`.
         pub version: Option<String>,
+        /// `ProductName`.
         pub product_name: Option<String>,
+        /// `ProductVersion`.
         pub product_version: Option<String>,
-        /// `MM/DD/YYYY HH:MM:SS`, as Windows wrote it.
+        /// `LinkDate`, the PE compile time, as Windows wrote it: `MM/DD/YYYY HH:MM:SS`.
         pub link_date: Option<String>,
+        /// `BinaryType`, for example `pe64_amd64`.
         pub binary_type: Option<String>,
+        /// `ProgramId`: the [`AmcacheApplication`] this file belongs to.
         pub program_id: Option<String>,
+        /// `IsOsComponent`.
         pub is_os_component: Option<bool>,
+        /// `Usn`: the file's NTFS update sequence number when inventoried.
         pub usn: Option<u64>,
     }
 
     impl AmcacheFile {
+        /// [`Self::key_last_written_filetime`] in UTC.
         pub fn key_last_written(&self) -> Option<DateTime<Utc>> {
             filetime_to_utc(self.key_last_written_filetime)
         }
 
+        /// The path as a join key; see [`crate::path::normalize`].
         pub fn normalized_path(&self) -> Option<String> {
             crate::path::normalize(self.path.as_deref()?)
         }
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    /// One `Root\InventoryApplication` record: an installed program.
     pub struct AmcacheApplication {
+        /// The record's key name, which file records refer to as `ProgramId`.
         pub program_id: String,
+        /// When Windows last updated the record.
         pub key_last_written_filetime: u64,
+        /// `Name`.
         pub name: Option<String>,
+        /// `Version`.
         pub version: Option<String>,
+        /// `Publisher`.
         pub publisher: Option<String>,
-        /// `MM/DD/YYYY HH:MM:SS`, as Windows wrote it.
+        /// `InstallDate`, as Windows wrote it: `MM/DD/YYYY HH:MM:SS`.
         pub install_date: Option<String>,
+        /// `RootDirPath`: the install folder.
         pub root_dir_path: Option<String>,
+        /// `Source`, for example `AddRemoveProgram`.
         pub source: Option<String>,
+        /// `UninstallString`.
         pub uninstall_string: Option<String>,
+        /// `RegistryKeyPath`: the uninstall key the record came from.
         pub registry_key_path: Option<String>,
     }
 
     impl AmcacheApplication {
+        /// [`Self::key_last_written_filetime`] in UTC.
         pub fn key_last_written(&self) -> Option<DateTime<Utc>> {
             filetime_to_utc(self.key_last_written_filetime)
         }
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    /// The decoded inventory.
     pub struct Amcache {
+        /// File records, in stored order.
         pub files: Vec<AmcacheFile>,
+        /// Installed-program records, in stored order.
         pub applications: Vec<AmcacheApplication>,
     }
 
     impl Amcache {
+        /// The installed program `file` belongs to, if any.
         pub fn application_for(&self, file: &AmcacheFile) -> Option<&AmcacheApplication> {
             let id = file.program_id.as_deref()?;
             self.applications
@@ -562,8 +620,9 @@ pub mod amcache {
         }
     }
 
+    /// Decodes the inventory from an opened Amcache.hve.
     pub fn parse(hive: &Hive) -> Result<Amcache, Error> {
-        let files = hive.open(r"Root\InventoryApplicationFile")?.ok_or(
+        let files = hive.open_key(r"Root\InventoryApplicationFile")?.ok_or(
             Error::UnsupportedFormat(
                 "Amcache without Root\\InventoryApplicationFile (layout before Windows 10 1709)",
             ),
@@ -573,7 +632,7 @@ pub mod amcache {
             .iter()
             .map(decode_file)
             .collect::<Result<_, _>>()?;
-        let applications = match hive.open(r"Root\InventoryApplication")? {
+        let applications = match hive.open_key(r"Root\InventoryApplication")? {
             Some(apps) => apps
                 .subkeys()?
                 .iter()
@@ -740,26 +799,36 @@ pub mod amcache {
     }
 }
 
+/// Joining ShimCache and Amcache records by normalized path.
 pub mod correlate {
     use crate::amcache::AmcacheFile;
     use crate::shimcache::ShimCacheEntry;
     use std::collections::BTreeMap;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    /// Which artifacts recorded a path.
     pub enum Presence {
+        /// Recorded by both artifacts.
         Both,
+        /// Recorded only in the ShimCache.
         ShimCacheOnly,
+        /// Recorded only in Amcache.
         AmcacheOnly,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
+    /// Everything recorded about one normalized path.
     pub struct Program<'a> {
+        /// The join key from [`crate::path::normalize`].
         pub path: String,
+        /// Matching ShimCache entries; several if the cache holds several spellings of the path.
         pub shimcache: Vec<&'a ShimCacheEntry>,
+        /// Matching Amcache file records.
         pub amcache: Vec<&'a AmcacheFile>,
     }
 
     impl Program<'_> {
+        /// Which artifacts recorded this path.
         pub fn presence(&self) -> Presence {
             match (self.shimcache.is_empty(), self.amcache.is_empty()) {
                 (false, false) => Presence::Both,
@@ -771,13 +840,18 @@ pub mod correlate {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    /// The result of [`correlate`].
     pub struct Correlation<'a> {
+        /// One row per normalized path, sorted by path.
         pub programs: Vec<Program<'a>>,
+        /// ShimCache entries with no join key, such as device paths and packaged apps.
         pub unmatched_shimcache: Vec<&'a ShimCacheEntry>,
+        /// Amcache records with no path or no join key.
         pub unmatched_amcache: Vec<&'a AmcacheFile>,
     }
 
     impl<'a> Correlation<'a> {
+        /// The rows with the given presence, in path order.
         pub fn with_presence(&self, presence: Presence) -> impl Iterator<Item = &Program<'a>> {
             self.programs
                 .iter()
@@ -785,6 +859,7 @@ pub mod correlate {
         }
     }
 
+    /// Joins ShimCache entries and Amcache file records by normalized path.
     pub fn correlate<'a>(
         shimcache: &'a [ShimCacheEntry],
         amcache: &'a [AmcacheFile],

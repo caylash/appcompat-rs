@@ -4,6 +4,10 @@ Parse the two Windows "application compatibility" artifacts, **ShimCache**
 (AppCompatCache) and **Amcache.hve**, from offline files, and **correlate**
 them by program path.
 
+It is a library for building your own tools on top of: a command-line
+triage tool, a JSON or CSV exporter, or an importer for your timeline
+platform.
+
 * Pure Rust, no `unsafe`, no Windows API: it builds and runs on Linux, macOS
   and Windows, so you can examine evidence from any analysis machine.
 * Includes its own read-only registry hive reader **with transaction-log
@@ -17,13 +21,10 @@ use appcompat::{amcache, correlate, hive::Hive, shimcache};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Offline copies of C:\Windows\System32\config\SYSTEM and
-    // C:\Windows\AppCompat\Programs\Amcache.hve, plus their .LOG1/.LOG2 files.
-    let read = std::fs::read;
-    let system = Hive::new(read("SYSTEM")?, &[&read("SYSTEM.LOG1")?, &read("SYSTEM.LOG2")?])?;
-    let amcache_hive = Hive::new(
-        read("Amcache.hve")?,
-        &[&read("Amcache.hve.LOG1")?, &read("Amcache.hve.LOG2")?],
-    )?;
+    // C:\Windows\AppCompat\Programs\Amcache.hve. Any .LOG1/.LOG2 files next
+    // to them are replayed automatically.
+    let system = Hive::open("SYSTEM")?;
+    let amcache_hive = Hive::open("Amcache.hve")?;
 
     let shim = shimcache::from_system_hive(&system)?;
     let inventory = amcache::parse(&amcache_hive)?;
@@ -39,10 +40,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Add it with `cargo add appcompat`.
+Add it with `cargo add appcompat`. The full API reference is on
+[docs.rs](https://docs.rs/appcompat).
 
-If you already read the registry with another tool, pass the raw
-`AppCompatCache` value bytes to `shimcache::parse` instead.
+| Call | Returns |
+| --- | --- |
+| `Hive::open(path)` | A hive read from disk, with `.LOG1`/`.LOG2` next to it replayed |
+| `Hive::new(bytes, &logs)` | The same from bytes you already have |
+| `shimcache::from_system_hive(&hive)` | ShimCache entries from a SYSTEM hive |
+| `shimcache::parse(bytes)` | ShimCache entries from a raw `AppCompatCache` value read with another tool |
+| `amcache::parse(&hive)` | Amcache file records and installed programs |
+| `correlate::correlate(&shim, &files)` | One row per program path, with its `Presence`, plus what could not be joined |
+
+Results are plain structs with public fields, ready to serialize however
+your tool needs.
 
 ## Why both, and why correlate
 
@@ -137,8 +148,8 @@ instead) are rejected with `Error::UnsupportedFormat`.
 Since Windows 8.1, Windows writes registry changes to the hive's
 `.LOG1`/`.LOG2` files first and to the hive file itself later. A hive copied
 before Windows caught up is "dirty", and its **newest changes exist only in
-the logs**. `Hive::new` replays the logs into an in-memory copy (the files
-are never modified) and refuses a dirty hive without logs
+the logs**. `Hive::open` and `Hive::new` replay the logs into an in-memory
+copy (the files are never modified) and refuse a dirty hive without logs
 (`Error::DirtyHive`). `Hive::new_ignoring_logs` reads the hive file as it is,
 which is useful when the logs were not collected, but the newest records may
 be missing.

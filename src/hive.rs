@@ -2,11 +2,18 @@ use crate::{Error, filetime_to_utc, malformed, u16_at, u32_at, u64_at, utf16_uni
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::path::Path;
+use std::{fs, io};
 
+/// String value type.
 pub const REG_SZ: u32 = 1;
+/// String containing unexpanded environment variables.
 pub const REG_EXPAND_SZ: u32 = 2;
+/// Binary value type.
 pub const REG_BINARY: u32 = 3;
+/// 32-bit little-endian integer.
 pub const REG_DWORD: u32 = 4;
+/// 64-bit little-endian integer.
 pub const REG_QWORD: u32 = 11;
 
 pub(crate) const BASE_BLOCK_LEN: usize = 4096;
@@ -59,6 +66,7 @@ pub(crate) const BIG_DATA_SEGMENT_LEN: usize = 16344;
 const BIG_DATA_MIN_MINOR_VERSION: u32 = 4;
 
 #[derive(Debug, Clone)]
+/// An opened hive. Keys and values are decoded on demand.
 pub struct Hive {
     bytes: Vec<u8>,
     /// (offset from the first hive bin, signed size), sorted by offset.
@@ -69,6 +77,7 @@ pub struct Hive {
 }
 
 impl Hive {
+    /// Opens a hive from bytes, replaying `logs` (`.LOG1`/`.LOG2` contents) if it is dirty.
     pub fn new(primary: Vec<u8>, logs: &[&[u8]]) -> Result<Self, Error> {
         validate_base_block(&primary, PRIMARY_FILE)?;
         if !is_dirty(&primary) {
@@ -81,15 +90,36 @@ impl Hive {
         Self::index(bytes, applied)
     }
 
+    /// Reads a hive file and replays any `.LOG1`/`.LOG2` files next to it.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
+        let primary = fs::read(path).map_err(|error| Error::Io(error.kind()))?;
+        let mut logs = Vec::new();
+        for suffix in [".LOG1", ".LOG2"] {
+            let mut log_path = path.as_os_str().to_owned();
+            log_path.push(suffix);
+            match fs::read(&log_path) {
+                Ok(log) => logs.push(log),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::Io(error.kind())),
+            }
+        }
+        let logs: Vec<&[u8]> = logs.iter().map(Vec::as_slice).collect();
+        Self::new(primary, &logs)
+    }
+
+    /// Opens a hive as it is, even if dirty; changes that exist only in its logs are missing.
     pub fn new_ignoring_logs(primary: Vec<u8>) -> Result<Self, Error> {
         validate_base_block(&primary, PRIMARY_FILE)?;
         Self::index(primary, 0)
     }
 
+    /// How many transaction-log entries were replayed (0 for a clean hive).
     pub fn replayed_log_entries(&self) -> usize {
         self.replayed_log_entries
     }
 
+    /// The root key.
     pub fn root(&self) -> Result<Key<'_>, Error> {
         let root = self.key(self.root)?;
         if root.flags & NK_ROOT == 0 {
@@ -101,7 +131,8 @@ impl Hive {
         Ok(root)
     }
 
-    pub fn open(&self, path: &str) -> Result<Option<Key<'_>>, Error> {
+    /// The key at a backslash-separated path below the root, matched case-insensitively.
+    pub fn open_key(&self, path: &str) -> Result<Option<Key<'_>>, Error> {
         let mut key = self.root()?;
         for part in path.split('\\').filter(|part| !part.is_empty()) {
             match key.subkey(part)? {
@@ -331,6 +362,7 @@ fn index_bin(
 }
 
 #[derive(Debug, Clone)]
+/// A registry key.
 pub struct Key<'h> {
     hive: &'h Hive,
     pub(crate) offset: u32,
@@ -340,18 +372,22 @@ pub struct Key<'h> {
 }
 
 impl<'h> Key<'h> {
+    /// The key's name, without its path.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Raw FILETIME of the key's last write.
     pub fn last_written_filetime(&self) -> u64 {
         u64_at(self.data, NK_LAST_WRITTEN).unwrap_or(0)
     }
 
+    /// [`Self::last_written_filetime`] in UTC.
     pub fn last_written(&self) -> Option<DateTime<Utc>> {
         filetime_to_utc(self.last_written_filetime())
     }
 
+    /// The subkeys, in stored order.
     pub fn subkeys(&self) -> Result<Vec<Key<'h>>, Error> {
         let count = u32_at(self.data, NK_SUBKEY_COUNT).unwrap_or(0) as usize;
         if count == 0 {
@@ -390,6 +426,7 @@ impl<'h> Key<'h> {
             .collect()
     }
 
+    /// The subkey with this name, matched case-insensitively.
     pub fn subkey(&self, name: &str) -> Result<Option<Key<'h>>, Error> {
         Ok(self
             .subkeys()?
@@ -397,6 +434,7 @@ impl<'h> Key<'h> {
             .find(|key| same_name(&key.name, name)))
     }
 
+    /// The values, in stored order.
     pub fn values(&self) -> Result<Vec<Value>, Error> {
         let count = u32_at(self.data, NK_VALUE_COUNT).unwrap_or(0) as usize;
         if count == 0 {
@@ -418,7 +456,7 @@ impl<'h> Key<'h> {
             .collect()
     }
 
-    /// `""` is the key's default value.
+    /// The value with this name, matched case-insensitively; `""` is the default value.
     pub fn value(&self, name: &str) -> Result<Option<Value>, Error> {
         Ok(self
             .values()?
@@ -428,13 +466,18 @@ impl<'h> Key<'h> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// A registry value with its raw data.
 pub struct Value {
+    /// The value name; empty for the key's default value.
     pub name: String,
+    /// The `REG_*` type as stored; Windows does not enforce it.
     pub data_type: u32,
+    /// The raw data.
     pub data: Vec<u8>,
 }
 
 impl Value {
+    /// The text of a `REG_SZ` or `REG_EXPAND_SZ`, up to the first NUL.
     pub fn string(&self) -> Option<String> {
         if self.data_type != REG_SZ && self.data_type != REG_EXPAND_SZ {
             return None;
@@ -445,12 +488,14 @@ impl Value {
         Some(String::from_utf16_lossy(&units))
     }
 
+    /// The number in a `REG_DWORD`.
     pub fn dword(&self) -> Option<u32> {
         (self.data_type == REG_DWORD)
             .then(|| u32_at(&self.data, 0))
             .flatten()
     }
 
+    /// The number in a `REG_QWORD`.
     pub fn qword(&self) -> Option<u64> {
         (self.data_type == REG_QWORD)
             .then(|| u64_at(&self.data, 0))

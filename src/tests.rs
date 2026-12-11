@@ -433,7 +433,7 @@ fn record_at(offset: u32) -> usize {
 
 fn subkey_record(bytes: &[u8], name: &str) -> usize {
     let hive = Hive::new(bytes.to_vec(), &[]).unwrap();
-    record_at(hive.open(name).unwrap().unwrap().offset)
+    record_at(hive.open_key(name).unwrap().unwrap().offset)
 }
 
 fn reseal(bytes: &mut [u8]) {
@@ -477,16 +477,16 @@ fn reads_keys_values_and_every_list_kind() {
         ("Lh", &["only"]),
         ("Ri", &["1", "2", "3"]),
     ] {
-        let key = hive.open(list).unwrap().unwrap();
+        let key = hive.open_key(list).unwrap().unwrap();
         assert_eq!(names(key.subkeys().unwrap()), expected, "{list}");
     }
-    assert_eq!(hive.open(r"lf\B").unwrap().unwrap().name(), "b");
-    assert!(hive.open(r"Lf\missing").unwrap().is_none());
-    let unicode = hive.open("ÜNÏCODE КЛЮЧ").unwrap().unwrap();
+    assert_eq!(hive.open_key(r"lf\B").unwrap().unwrap().name(), "b");
+    assert!(hive.open_key(r"Lf\missing").unwrap().is_none());
+    let unicode = hive.open_key("ÜNÏCODE КЛЮЧ").unwrap().unwrap();
     assert_eq!(unicode.name(), "Ünïcode ключ");
     assert_eq!(unicode.last_written(), None);
 
-    let values = hive.open("Values").unwrap().unwrap();
+    let values = hive.open_key("Values").unwrap().unwrap();
     let get = |name: &str| values.value(name).unwrap().unwrap();
     assert_eq!(get("text").string().as_deref(), Some("hello"));
     assert_eq!(get("").string().as_deref(), Some("default"));
@@ -614,7 +614,7 @@ fn key_tree_cannot_loop_or_repeat() {
     write_u32(&mut bytes, list + 4, read_u32(&clean, BASE_ROOT_CELL));
     let hive = Hive::new(bytes, &[]).unwrap();
     assert!(
-        hive.open("Lh").unwrap().unwrap().subkeys().is_err(),
+        hive.open_key("Lh").unwrap().unwrap().subkeys().is_err(),
         "root listed as a subkey"
     );
 
@@ -625,7 +625,7 @@ fn key_tree_cannot_loop_or_repeat() {
     write_u32(&mut bytes, list + 8, first);
     let hive = Hive::new(bytes, &[]).unwrap();
     assert!(
-        matches!(hive.open("Li").unwrap().unwrap().subkeys(), Err(Error::Malformed { reason, .. }) if reason.contains("twice"))
+        matches!(hive.open_key("Li").unwrap().unwrap().subkeys(), Err(Error::Malformed { reason, .. }) if reason.contains("twice"))
     );
 
     let mut bytes = clean.clone();
@@ -634,14 +634,14 @@ fn key_tree_cannot_loop_or_repeat() {
     write_u32(&mut bytes, record_at(index) + 4, index);
     let hive = Hive::new(bytes, &[]).unwrap();
     assert!(
-        hive.open("Ri").unwrap().unwrap().subkeys().is_err(),
+        hive.open_key("Ri").unwrap().unwrap().subkeys().is_err(),
         "ri index pointing at itself"
     );
 
     let mut bytes = clean.clone();
     write_u32(&mut bytes, li + NK_SUBKEY_COUNT, 2);
     let hive = Hive::new(bytes, &[]).unwrap();
-    assert!(hive.open("Li").unwrap().unwrap().subkeys().is_err());
+    assert!(hive.open_key("Li").unwrap().unwrap().subkeys().is_err());
 }
 
 #[test]
@@ -656,20 +656,20 @@ fn value_data_bounds_are_checked() {
     let mut bytes = clean.clone();
     write_u32(&mut bytes, small + VK_DATA_LEN, VK_DATA_INLINE | 5);
     let hive = Hive::new(bytes, &[]).unwrap();
-    assert!(hive.open("Values").unwrap().unwrap().values().is_err());
+    assert!(hive.open_key("Values").unwrap().unwrap().values().is_err());
 
     let mut bytes = clean.clone();
     write_u32(&mut bytes, large + VK_DATA_LEN, 50_000);
     let hive = Hive::new(bytes, &[]).unwrap();
     assert!(matches!(
-        hive.open("Values").unwrap().unwrap().value("Large"),
+        hive.open_key("Values").unwrap().unwrap().value("Large"),
         Err(Error::Malformed { reason, .. }) if reason.contains("big-data")
     ));
 
     let mut bytes = clean.clone();
     write_u32(&mut bytes, values_key + NK_VALUE_COUNT, u32::MAX);
     let hive = Hive::new(bytes, &[]).unwrap();
-    assert!(hive.open("Values").unwrap().unwrap().values().is_err());
+    assert!(hive.open_key("Values").unwrap().unwrap().values().is_err());
 }
 
 #[test]
@@ -689,13 +689,13 @@ fn dirty_hive_replays_its_log() {
     );
     let stale = Hive::new_ignoring_logs(primary.clone()).unwrap();
     assert!(
-        stale.open("New").unwrap().is_none(),
+        stale.open_key("New").unwrap().is_none(),
         "primary alone lacks the newest key"
     );
 
     let hive = Hive::new(primary, &[&log]).unwrap();
     assert_eq!(hive.replayed_log_entries(), 1);
-    let key = hive.open("New").unwrap().unwrap();
+    let key = hive.open_key("New").unwrap().unwrap();
     assert_eq!(
         key.value("Only").unwrap().unwrap().string().as_deref(),
         Some("in the log")
@@ -757,7 +757,33 @@ fn utf16_names_round_trip() {
         &[],
     )
     .unwrap();
-    let key = hive.open(name).unwrap().unwrap();
+    let key = hive.open_key(name).unwrap().unwrap();
     assert_eq!(key.values().unwrap()[0].name, name);
     assert_eq!(utf16(name).len(), 6);
+}
+
+#[test]
+fn open_reads_the_logs_next_to_the_hive() {
+    let dir = std::env::temp_dir().join(format!("appcompat-open-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Amcache.hve");
+    let old = build(&Key::new("ROOT").child(Key::new("Old")));
+    let new = build(
+        &Key::new("ROOT")
+            .child(Key::new("Old"))
+            .child(Key::new("New")),
+    );
+    let mut primary = old.clone();
+    let log = make_dirty_with_log(&mut primary, 2, &new[BASE_BLOCK_LEN..]);
+    std::fs::write(&path, &primary).unwrap();
+    assert_eq!(Hive::open(&path).unwrap_err(), Error::DirtyHive);
+
+    std::fs::write(dir.join("Amcache.hve.LOG1"), &log).unwrap();
+    let hive = Hive::open(&path).unwrap();
+    assert!(hive.open_key("New").unwrap().is_some());
+    assert_eq!(
+        Hive::open(dir.join("missing.hve")).unwrap_err(),
+        Error::Io(std::io::ErrorKind::NotFound)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
